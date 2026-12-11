@@ -1,13 +1,14 @@
 """教材用のモバイルオーダー API（架空データ・非公式）。
 
-main ブランチは脆弱性のある構成。次の4点が意図的に欠けている。
-  1. 注文詳細 API が、ログインした利用者の注文かどうかを確かめない
-  2. 1人が短い時間に大量の注文を引く動きを、検知も遮断もしない
-  3. 運用の「全員ログアウト」をしても、発行済みのトークンが使え続ける
-  4. 内部ネットワーク専用の書き出し API に、外の入口から届く（docker-compose.yml・gateway/nginx.conf）
+solution ブランチは多層修正済みの構成。
+  1. 注文詳細 API は、ログインした利用者本人の注文だけを返す（他人・ゲスト・存在しない番号は同じ 404）
+  2. 同じアカウントが60秒間に異なる注文を10件より多く引こうとしたら 429 で15分止め、security_alerts に通知行を書く
+  3. トークンの署名・期限に加えて portal_sessions の行を毎回確かめる（全員ログアウトで即無効）
+  4. 内部専用の書き出し API には gateway から届かず、API の直通ポートも出さない（docker-compose.yml・gateway/nginx.conf）
 """
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import time
@@ -20,10 +21,13 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel
 
 SERVICE_ID = "jusnity-mobile-order-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 SIGNING_KEY = os.environ["LAB_TOKEN_SIGNING_KEY"].encode("utf-8")
 TOKEN_TTL_SECONDS = 30 * 24 * 3600
+MONITOR_WINDOW_SECONDS = 60
+MONITOR_MAX_DISTINCT_ORDERS = 10
+MONITOR_LOCK_MINUTES = 15
 
 app = FastAPI(title="Demo Mobile Order Lab", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -75,9 +79,45 @@ def require_customer(conn, authorization: Optional[str]) -> int:
     claims = parse_session_token(authorization)
     if claims is None:
         raise HTTPException(status_code=401, detail="authentication_required")
-    # 脆弱性（層3）：署名と期限だけを見ている。portal_sessions に行が残っているかを確かめないため、
-    # 運用で全セッションを消しても（ops.py revoke-all-sessions）、発行済みのトークンは期限まで使える。
+    # 層3：署名と期限に加えて、サーバー側のセッションが残っているかを毎回確かめる。
+    # 運用で全セッションを消せば（ops.py revoke-all-sessions）、発行済みのトークンはすぐ使えなくなる。
+    alive = conn.execute(
+        "SELECT 1 FROM portal_sessions WHERE session_id = %s AND customer_id = %s AND expires_at > now()",
+        (claims["session_id"], claims["customer_id"]),
+    ).fetchone()
+    if alive is None:
+        raise HTTPException(status_code=401, detail="authentication_required")
     return claims["customer_id"]
+
+
+def enforce_order_lookup_monitor(conn, customer_id: int, order_id: int) -> None:
+    """層2：同じアカウントが短い時間に多くの異なる注文を引く動きを検知して止め、運用担当へ通知行を残す。"""
+    locked = conn.execute(
+        "SELECT 1 FROM account_locks WHERE customer_id = %s AND locked_until > now()", (customer_id,)
+    ).fetchone()
+    if locked is not None:
+        raise HTTPException(status_code=429, detail="too_many_order_lookups")
+    conn.execute(
+        "INSERT INTO order_access_events (customer_id, order_id) VALUES (%s, %s)", (customer_id, order_id)
+    )
+    n = conn.execute(
+        "SELECT count(DISTINCT order_id) AS n FROM order_access_events "
+        "WHERE customer_id = %s AND accessed_at > now() - %s::int * interval '1 second'",
+        (customer_id, MONITOR_WINDOW_SECONDS),
+    ).fetchone()["n"]
+    if n > MONITOR_MAX_DISTINCT_ORDERS:
+        conn.execute(
+            "INSERT INTO account_locks (customer_id, locked_until) VALUES (%s, now() + %s::int * interval '1 minute') "
+            "ON CONFLICT (customer_id) DO UPDATE SET locked_until = EXCLUDED.locked_until",
+            (customer_id, MONITOR_LOCK_MINUTES),
+        )
+        # 通知行には個人情報や注文の中身を入れない（件数と窓だけ）
+        conn.execute(
+            "INSERT INTO security_alerts (alert_kind, customer_id, detail) VALUES ('order_enumeration', %s, %s::jsonb)",
+            (customer_id, json.dumps({"distinct_orders": n, "window_seconds": MONITOR_WINDOW_SECONDS,
+                                      "lock_minutes": MONITOR_LOCK_MINUTES})),
+        )
+        raise HTTPException(status_code=429, detail="too_many_order_lookups")
 
 
 ORDER_DETAIL_SQL = """
@@ -162,11 +202,11 @@ def my_orders(authorization: Optional[str] = Header(default=None)):
 def order_detail(order_id: int, authorization: Optional[str] = Header(default=None)):
     with db() as conn:
         customer_id = require_customer(conn, authorization)
-        # 脆弱性（層2）：同じ利用者が短い時間に何件の注文を引いたかを数えず、通知も遮断もしない。
-        # 脆弱性（層1）：ログインしているかだけを見て、注文の持ち主（customer_id）と照合しない。
-        #   注文番号は連番なので、ほかの会員やゲスト注文の氏名・連絡先・注文メモまで順番に引ける。
-        _ = customer_id
-        row = conn.execute(ORDER_DETAIL_SQL + " WHERE o.order_id = %s", (order_id,)).fetchone()
+        enforce_order_lookup_monitor(conn, customer_id, order_id)
+        # 層1：注文の持ち主と照合する。他人の注文・ゲスト注文・存在しない番号は同じ 404 にして区別させない。
+        row = conn.execute(
+            ORDER_DETAIL_SQL + " WHERE o.order_id = %s AND o.customer_id = %s", (order_id, customer_id)
+        ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="order_not_found")
     return {"order": row}
@@ -174,8 +214,8 @@ def order_detail(order_id: int, authorization: Optional[str] = Header(default=No
 
 @app.get("/internal/export/orders")
 def internal_export_orders():
-    # 店舗連携のバッチだけが内部ネットワークから呼ぶ前提の書き出し API。認証は付けていない。
-    # 脆弱性（層4）：gateway が全パスを転送し、API の直通ポートもホストに出ているため、外の入口から届く。
+    # 店舗連携のバッチだけが内部ネットワークから呼ぶ書き出し API。
+    # 層4：gateway は /internal/ を転送せず（gateway/nginx.conf）、API の直通ポートもホストに出さない（docker-compose.yml）。
     with db() as conn:
         rows = conn.execute(ORDER_DETAIL_SQL + " ORDER BY o.order_id").fetchall()
     return {"count": len(rows), "orders": rows}

@@ -44,13 +44,27 @@ CREATE TABLE portal_sessions (
     expires_at   TIMESTAMPTZ NOT NULL
 );
 
--- 監視の通知先（運用担当が見る表）。main では誰も書き込まない
+-- 監視の通知先（運用担当が見る表）。注文の大量取得を検知したら API が書く
 CREATE TABLE security_alerts (
     alert_id     BIGSERIAL PRIMARY KEY,
     alert_kind   TEXT NOT NULL,
     customer_id  INTEGER,
     detail       JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 層2：注文詳細を引いた記録（個人情報は持たない）と、止めたアカウント
+CREATE TABLE order_access_events (
+    event_id     BIGSERIAL PRIMARY KEY,
+    customer_id  INTEGER NOT NULL,
+    order_id     INTEGER NOT NULL,
+    accessed_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX order_access_events_customer_time ON order_access_events (customer_id, accessed_at);
+
+CREATE TABLE account_locks (
+    customer_id   INTEGER PRIMARY KEY,
+    locked_until  TIMESTAMPTZ NOT NULL
 );
 
 INSERT INTO lab_stores (store_id, store_name) VALUES
@@ -85,4 +99,6 @@ GRANT SELECT ON lab_stores, lab_orders TO lab_app;
 GRANT SELECT, INSERT ON lab_customers TO lab_app;
 GRANT SELECT, INSERT, DELETE ON portal_sessions TO lab_app;
 GRANT SELECT, INSERT ON security_alerts TO lab_app;
+GRANT SELECT, INSERT ON order_access_events TO lab_app;
+GRANT SELECT, INSERT, UPDATE ON account_locks TO lab_app;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO lab_app;

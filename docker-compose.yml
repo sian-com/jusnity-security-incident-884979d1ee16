@@ -1,4 +1,4 @@
-name: jusnity-lab-d124-main
+name: jusnity-lab-d124-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_order"]
       interval: 2s
@@ -23,9 +25,12 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 設定漏れ：gateway を通らない API の直通ポートがホスト側に開いたままになっている
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-23121}:8000"
+    # 層4：API はホストにポートを出さない。gateway からだけ届く
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -35,3 +40,10 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-23120}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true
