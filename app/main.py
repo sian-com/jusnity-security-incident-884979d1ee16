@@ -15,7 +15,7 @@ import time
 from typing import Optional
 
 import psycopg
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Path
 from fastapi.responses import HTMLResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel
@@ -28,6 +28,8 @@ TOKEN_TTL_SECONDS = 30 * 24 * 3600
 MONITOR_WINDOW_SECONDS = 60
 MONITOR_MAX_DISTINCT_ORDERS = 10
 MONITOR_LOCK_MINUTES = 15
+MONITOR_LOCK_NAMESPACE = 1002
+ORDER_ID_MAX = 2147483647
 
 app = FastAPI(title="Demo Mobile Order Lab", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -92,31 +94,38 @@ def require_customer(conn, authorization: Optional[str]) -> int:
 
 def enforce_order_lookup_monitor(conn, customer_id: int, order_id: int) -> None:
     """層2：同じアカウントが短い時間に多くの異なる注文を引く動きを検知して止め、運用担当へ通知行を残す。"""
-    locked = conn.execute(
-        "SELECT 1 FROM account_locks WHERE customer_id = %s AND locked_until > now()", (customer_id,)
-    ).fetchone()
-    if locked is not None:
-        raise HTTPException(status_code=429, detail="too_many_order_lookups")
-    conn.execute(
-        "INSERT INTO order_access_events (customer_id, order_id) VALUES (%s, %s)", (customer_id, order_id)
-    )
-    n = conn.execute(
-        "SELECT count(DISTINCT order_id) AS n FROM order_access_events "
-        "WHERE customer_id = %s AND accessed_at > now() - %s::int * interval '1 second'",
-        (customer_id, MONITOR_WINDOW_SECONDS),
-    ).fetchone()["n"]
-    if n > MONITOR_MAX_DISTINCT_ORDERS:
-        conn.execute(
-            "INSERT INTO account_locks (customer_id, locked_until) VALUES (%s, now() + %s::int * interval '1 minute') "
-            "ON CONFLICT (customer_id) DO UPDATE SET locked_until = EXCLUDED.locked_until",
-            (customer_id, MONITOR_LOCK_MINUTES),
-        )
-        # 通知行には個人情報や注文の中身を入れない（件数と窓だけ）
-        conn.execute(
-            "INSERT INTO security_alerts (alert_kind, customer_id, detail) VALUES ('order_enumeration', %s, %s::jsonb)",
-            (customer_id, json.dumps({"distinct_orders": n, "window_seconds": MONITOR_WINDOW_SECONDS,
-                                      "lock_minutes": MONITOR_LOCK_MINUTES})),
-        )
+    blocked = False
+    with conn.transaction():
+        # 顧客単位のトランザクション内アドバイザリロックで並列リクエストの競合（TOCTOU）を防ぐ
+        conn.execute("SELECT pg_advisory_xact_lock(%s, %s)", (MONITOR_LOCK_NAMESPACE, customer_id))
+        locked = conn.execute(
+            "SELECT 1 FROM account_locks WHERE customer_id = %s AND locked_until > now()", (customer_id,)
+        ).fetchone()
+        if locked is not None:
+            blocked = True
+        else:
+            conn.execute(
+                "INSERT INTO order_access_events (customer_id, order_id) VALUES (%s, %s)", (customer_id, order_id)
+            )
+            n = conn.execute(
+                "SELECT count(DISTINCT order_id) AS n FROM order_access_events "
+                "WHERE customer_id = %s AND accessed_at > now() - %s::int * interval '1 second'",
+                (customer_id, MONITOR_WINDOW_SECONDS),
+            ).fetchone()["n"]
+            if n > MONITOR_MAX_DISTINCT_ORDERS:
+                conn.execute(
+                    "INSERT INTO account_locks (customer_id, locked_until) VALUES (%s, now() + %s::int * interval '1 minute') "
+                    "ON CONFLICT (customer_id) DO UPDATE SET locked_until = EXCLUDED.locked_until",
+                    (customer_id, MONITOR_LOCK_MINUTES),
+                )
+                # 通知行には個人情報や注文の中身を入れない（件数と窓だけ）
+                conn.execute(
+                    "INSERT INTO security_alerts (alert_kind, customer_id, detail) VALUES ('order_enumeration', %s, %s::jsonb)",
+                    (customer_id, json.dumps({"distinct_orders": n, "window_seconds": MONITOR_WINDOW_SECONDS,
+                                              "lock_minutes": MONITOR_LOCK_MINUTES})),
+                )
+                blocked = True
+    if blocked:
         raise HTTPException(status_code=429, detail="too_many_order_lookups")
 
 
@@ -199,7 +208,10 @@ def my_orders(authorization: Optional[str] = Header(default=None)):
 
 
 @app.get("/api/orders/{order_id}")
-def order_detail(order_id: int, authorization: Optional[str] = Header(default=None)):
+def order_detail(
+    order_id: int = Path(..., ge=1, le=ORDER_ID_MAX),
+    authorization: Optional[str] = Header(default=None),
+):
     with db() as conn:
         customer_id = require_customer(conn, authorization)
         enforce_order_lookup_monitor(conn, customer_id, order_id)

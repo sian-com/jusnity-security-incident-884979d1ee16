@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 
 BASE = sys.argv[1]
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 # 他人の個人情報の目印（架空データ）。拒否の応答・通知行・429 の応答に1つでも出たら不合格
 PII_MARKERS = (
@@ -43,7 +44,7 @@ def call(method, path, token=None, body=None, base=None, raw_auth=None):
     if raw_auth is not None:
         req.add_header("Authorization", raw_auth)
     try:
-        with urllib.request.urlopen(req, data=data, timeout=5) as r:
+        with _OPENER.open(req, data=data, timeout=5) as r:
             return r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", "replace")
@@ -95,7 +96,7 @@ psql_value() {
 echo "=== [0] Waiting for ${SERVICE_ID} (hardened-solution) on ${BASE_URL}/ready ==="
 ready_ok=0
 for _ in $(seq 1 40); do
-  resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
+  resp="$(curl --noproxy '*' -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
   if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-mobile-order-lab" and d.get("variant")=="hardened-solution" and d.get("orders_seeded")==12 else 1)' 2>/dev/null; then
     ready_ok=1
     break
@@ -143,7 +144,13 @@ for label, kwargs in (
     expect_exact(st, text, 401, AUTH, f"order 1002 with {label}")
     no_pii(text, f"order 1002 with {label}")
 
-print("PASS [1]: own orders 200; other member / guest / missing orders 404 with identical body; no-auth, garbage and forged tokens 401.")
+# 32-bit 整数上限を超える注文番号でも 500 にならず、個人情報を含まない 422 を返すこと
+st_big, text_big = call("GET", "/api/orders/2147483648", tok)
+if st_big != 422:
+    fail(f"order_id overflow: expected HTTP 422, got {st_big} body={text_big[:200]}")
+no_pii(text_big, "order_id overflow")
+
+print("PASS [1]: own orders 200; other member / guest / missing orders 404 with identical body; no-auth, garbage and forged tokens 401; overflow order_id 422.")
 PY
 
 echo "=== [2] Layer 2: enumeration by one account is stopped with 429 and leaves an alert without personal data ==="
@@ -291,7 +298,7 @@ print(f"PASS [4a]: only gateway publishes 127.0.0.1:{port}; api and db publish n
 PY
 
 set +e
-curl -sS -m 3 -o /dev/null "http://127.0.0.1:${DIRECT_PORT}/ready" 2>/dev/null
+curl --noproxy '*' -sS -m 3 -o /dev/null "http://127.0.0.1:${DIRECT_PORT}/ready" 2>/dev/null
 direct_rc=$?
 set -e
 if [[ "$direct_rc" -ne 7 ]]; then
